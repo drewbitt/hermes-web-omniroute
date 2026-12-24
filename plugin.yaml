@@ -1,0 +1,9 @@
+name: web-omniroute
+version: "0.2.0"
+description: "OmniRoute web search + page extraction backend for Hermes: /v1/search and /v1/web/fetch, with optional saved-combo routing (ordered provider fallback)."
+author: drewbitt
+license: MIT
+kind: backend
+provides_web_providers:
+  - omniroute
+requires_hermes: ">=0.19"
