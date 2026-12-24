@@ -17,6 +17,7 @@ import json
 import logging
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional, Tuple
@@ -35,7 +36,34 @@ logger = logging.getLogger(__name__)
 
 _DESCRIPTION_LIMIT = 800
 _MAX_RESULTS = 100
-_VERSION = "0.2.0"
+_MAX_READ_BYTES = 2_000_000
+_VERSION = "0.2.1"
+_USER_AGENT = f"hermes-web-omniroute/{_VERSION}"
+
+
+class _NoCrossHostRedirect(urllib.request.HTTPRedirectHandler):
+    """Follow same-host redirects; drop Authorization when the host changes."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        old_host = urllib.parse.urlparse(req.full_url).netloc.lower()
+        new = urllib.parse.urlparse(newurl)
+        if new.scheme not in ("http", "https"):
+            raise urllib.error.URLError(f"refusing redirect to {new.scheme!r} URL")
+        if new.netloc and old_host and new.netloc.lower() != old_host:
+            headers = {k: v for k, v in headers.items() if k.lower() != "authorization"}
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_OPENER = urllib.request.build_opener(_NoCrossHostRedirect)
+
+
+def _validate_base_url(base: str) -> str:
+    parsed = urllib.parse.urlparse(base)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise RuntimeError(
+            f"Invalid OMNIROUTE_BASE_URL {base!r}: expected http(s)://host[:port]/api/v1"
+        )
+    return base
 
 
 def _route_label(route: Optional[Tuple[str, str]]) -> str:
@@ -49,21 +77,25 @@ def _post_json(path: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         raise RuntimeError(
             "OmniRoute token missing: set OMNIROUTE_API_KEY (or OMNIROUTE_CLIENT_KEY)"
         )
+    base = _validate_base_url(resolve_base_url())
     request = urllib.request.Request(
-        f"{resolve_base_url()}{path}",
+        f"{base}{path}",
         data=json.dumps(payload).encode("utf-8"),
         headers={
             "Authorization": f"Bearer {token}",
             "Content-Type": "application/json",
-            "User-Agent": f"hermes-web-omniroute/{_VERSION}",
+            "User-Agent": _USER_AGENT,
         },
         method="POST",
     )
     try:
-        with urllib.request.urlopen(request, timeout=resolve_timeout()) as response:
-            raw = response.read()
+        with _OPENER.open(request, timeout=resolve_timeout()) as response:
+            raw = response.read(_MAX_READ_BYTES + 1)
     except urllib.error.HTTPError as exc:
-        body = exc.read()[:500].decode("utf-8", "replace")
+        try:
+            body = exc.read(500).decode("utf-8", "replace")
+        finally:
+            exc.close()
         raise RuntimeError(f"OmniRoute HTTP {exc.code} on {path}: {body}") from exc
     except urllib.error.URLError as exc:
         raise RuntimeError(f"OmniRoute request failed on {path}: {exc.reason}") from exc
@@ -73,9 +105,10 @@ def _post_json(path: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         raise RuntimeError(f"OmniRoute returned non-JSON on {path}") from exc
     if not isinstance(parsed, dict):
         raise RuntimeError(f"OmniRoute returned unexpected JSON on {path}")
-    if isinstance(parsed.get("error"), dict):
-        message = parsed["error"].get("message") or "unknown error"
-        raise RuntimeError(f"OmniRoute error on {path}: {message}")
+    error = parsed.get("error")
+    if error:
+        message = error.get("message") if isinstance(error, dict) else str(error)
+        raise RuntimeError(f"OmniRoute error on {path}: {message or 'unknown error'}")
     return parsed
 
 
@@ -92,37 +125,51 @@ def _build_search_payload(
     return payload
 
 
+def _as_text(value: Any) -> str:
+    return value.strip() if isinstance(value, str) else ("" if value is None else str(value))
+
+
 def _search_hits(body: Dict[str, Any]) -> List[Dict[str, Any]]:
+    results = body.get("results")
+    if not isinstance(results, list):
+        raise RuntimeError("OmniRoute search response missing results list")
     hits: List[Dict[str, Any]] = []
-    for index, item in enumerate(body.get("results") or [], start=1):
+    for index, item in enumerate(results, start=1):
         if not isinstance(item, dict):
             continue
-        description = (
-            item.get("snippet") or item.get("description") or item.get("content") or ""
-        ).strip()
+        description = _as_text(
+            item.get("snippet") or item.get("description") or item.get("content")
+        )
         if len(description) > _DESCRIPTION_LIMIT:
             description = description[:_DESCRIPTION_LIMIT].rstrip() + "…"
+        position = item.get("position")
+        if not isinstance(position, int):
+            position = index
         hits.append(
             {
-                "title": item.get("title") or "",
-                "url": item.get("url") or "",
+                "title": _as_text(item.get("title")),
+                "url": _as_text(item.get("url")),
                 "description": description,
-                "position": item.get("position") if item.get("position") is not None else index,
+                "position": position,
             }
         )
     return hits
 
 
-def _extract_document(url: str, body: Dict[str, Any]) -> Dict[str, Any]:
-    content = body.get("content") or ""
+def _extract_document(requested_url: str, body: Dict[str, Any]) -> Dict[str, Any]:
+    content = body.get("content")
+    content = content if isinstance(content, str) else ""
+    if not content.strip():
+        raise RuntimeError("OmniRoute returned empty content")
     metadata = dict(body["metadata"]) if isinstance(body.get("metadata"), dict) else {}
+    metadata.setdefault("sourceURL", requested_url)
     title = body.get("title") or metadata.get("title") or ""
     for key in ("provider", "links", "screenshot_url"):
         if body.get(key):
             metadata[key] = body[key]
     return {
-        "url": body.get("url") or url,
-        "title": title,
+        "url": body.get("url") or requested_url,
+        "title": title if isinstance(title, str) else str(title),
         "content": content,
         "raw_content": content,
         "metadata": metadata,
@@ -151,32 +198,24 @@ class OmniRouteWebSearchProvider(WebSearchProvider):
         return bool(resolve_token())
 
     def get_setup_schema(self) -> Dict[str, Any]:
+        # Env is profile-scoped (.env); the picker must not mark the provider
+        # unconfigured when the optional base URL prompt is left blank.
         return {
             "name": self.display_name,
             "badge": "gateway",
             "tag": "Web search + page extraction through your OmniRoute gateway; saved search/fetch combos give ordered provider fallback.",
-            "env_vars": [
-                {
-                    "key": "OMNIROUTE_API_KEY",
-                    "prompt": "OmniRoute API key (falls back to OMNIROUTE_CLIENT_KEY)",
-                    "url": "",
-                },
-                {
-                    "key": "OMNIROUTE_BASE_URL",
-                    "prompt": "OmniRoute API root (default http://localhost:20128/api/v1)",
-                    "url": "",
-                },
-            ],
+            "env_vars": [],
         }
 
     def search(self, query: str, limit: int = 5) -> Dict[str, Any]:
         query = (query or "").strip()
         if not query:
             return {"success": False, "error": "Query is required and must be non-empty"}
-        route = resolve_route("search")
-        payload = _build_search_payload(query, limit, route)
         started = time.monotonic()
+        route: Optional[Tuple[str, str]] = None
         try:
+            route = resolve_route("search")
+            payload = _build_search_payload(query, limit, route)
             body = _post_json("/search", payload)
             if not isinstance(body, dict):
                 raise RuntimeError("OmniRoute returned unexpected JSON on /search")
@@ -199,7 +238,12 @@ class OmniRouteWebSearchProvider(WebSearchProvider):
         cleaned = [u.strip() for u in (urls or []) if isinstance(u, str) and u.strip()]
         if not cleaned:
             return []
-        route = resolve_route("fetch")
+        started = time.monotonic()
+        try:
+            route = resolve_route("fetch")
+            workers = min(resolve_concurrency(), len(cleaned))
+        except Exception as exc:  # config/secret-scope failure: per-URL errors, never raise
+            return [_extract_error(u, str(exc)) for u in cleaned]
 
         def one(url: str) -> Dict[str, Any]:
             payload: Dict[str, Any] = {"url": url}
@@ -207,12 +251,10 @@ class OmniRouteWebSearchProvider(WebSearchProvider):
                 payload[route[0]] = route[1]
             try:
                 body = _post_json("/web/fetch", payload)
+                return _extract_document(url, body)
             except Exception as exc:  # per-URL failure never aborts the batch
                 return _extract_error(url, str(exc))
-            return _extract_document(url, body)
 
-        started = time.monotonic()
-        workers = min(resolve_concurrency(), len(cleaned))
         if workers <= 1:
             results = [one(url) for url in cleaned]
         else:

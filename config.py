@@ -10,7 +10,7 @@ from typing import Optional, Tuple
 from agent.web_search_provider import get_provider_env
 
 DEFAULT_BASE_URL = "http://localhost:20128/api/v1"
-DEFAULT_TIMEOUT_SECONDS = 60
+DEFAULT_TIMEOUT_SECONDS = 30
 DEFAULT_EXTRACT_CONCURRENCY = 4
 
 
@@ -47,15 +47,13 @@ def resolve_route(kind: str) -> Optional[Tuple[str, str]]:
 
 
 def resolve_timeout() -> float:
-    """Per-request HTTP timeout in seconds (default 60, clamped to 1..600)."""
+    """Per-request timeout in seconds (default 30, clamped to 1..600)."""
     raw = get_provider_env("OMNIROUTE_WEB_TIMEOUT") or ""
     try:
         value = float(raw)
     except ValueError:
         return float(DEFAULT_TIMEOUT_SECONDS)
-    if 0 < value <= 600:
-        return value
-    return float(DEFAULT_TIMEOUT_SECONDS)
+    return max(1.0, min(value, 600.0))
 
 
 def resolve_concurrency() -> int:

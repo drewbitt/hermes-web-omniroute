@@ -51,10 +51,13 @@ profile `.env`.
 | `OMNIROUTE_SEARCH_PROVIDER` | no | Pin one search provider (e.g. `keenable-search`), sent as `provider`. |
 | `OMNIROUTE_FETCH_COMBO` | no | Saved combo name for page fetch, sent as `model`. |
 | `OMNIROUTE_FETCH_PROVIDER` | no | Pin one fetch provider. |
-| `OMNIROUTE_WEB_TIMEOUT` | no | Per-request timeout in seconds (default 60). |
+| `OMNIROUTE_WEB_TIMEOUT` | no | Per-request timeout in seconds (default 30, clamped 1–600). |
 | `OMNIROUTE_EXTRACT_CONCURRENCY` | no | Max parallel page fetches in `extract()` (default 4, clamped 1–8). |
 
 \* or `OMNIROUTE_CLIENT_KEY`. The provider is "available" when either is set.
+
+Set these in the profile `.env` (the Hermes provider picker does not prompt for
+them; the base URL and token are optional in the sense that defaults/aliases exist).
 
 Routing precedence per capability: **combo (`model`) > provider pin
 (`provider`) > OmniRoute auto-select**. A request never sends both `model` and

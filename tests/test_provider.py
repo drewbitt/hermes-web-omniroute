@@ -199,10 +199,14 @@ class OmniRouteProviderTests(unittest.TestCase):
         self.assertEqual(good["metadata"]["links"], ["https://example.com/a"])
         self.assertIn("error", bad)
         self.assertIn("HTTP 400", bad["error"])
-        sent = _Handler.requests[0]
-        self.assertEqual(sent["path"], "/api/v1/web/fetch")
-        self.assertEqual(sent["payload"]["model"], "hermes-search")
-        self.assertEqual(sent["payload"]["url"], "https://example.com/good")
+        sent = [r for r in _Handler.requests if r["path"] == "/api/v1/web/fetch"]
+        self.assertEqual(len(sent), 2)
+        for req in sent:
+            self.assertEqual(req["payload"]["model"], "hermes-search")
+        self.assertEqual(
+            {req["payload"]["url"] for req in sent},
+            {"https://example.com/good", "https://example.com/bad"},
+        )
 
     # --- config / availability ---------------------------------------------
     def test_token_falls_back_to_hermes_client_key(self):
@@ -272,6 +276,91 @@ class OmniRouteProviderTests(unittest.TestCase):
             provider_mod._post_json = original
         self.assertFalse(out["success"])
         self.assertIn("unexpected JSON", out["error"])
+
+    # --- review follow-ups ----------------------------------------------------
+    def test_extract_sets_source_url_for_cache_keying(self):
+        original = provider_mod._post_json
+        provider_mod._post_json = lambda path, payload: {
+            "url": "https://final.example/x",
+            "content": "body",
+            "metadata": {"title": "t"},
+        }
+        try:
+            out = self.provider.extract(["https://start.example/x"])
+        finally:
+            provider_mod._post_json = original
+        self.assertEqual(out[0]["url"], "https://final.example/x")
+        self.assertEqual(out[0]["metadata"]["sourceURL"], "https://start.example/x")
+
+    def test_extract_is_actually_concurrent(self):
+        import threading
+        import time as _time
+
+        lock = threading.Lock()
+        active = {"now": 0, "max": 0}
+
+        def fake_post(path, payload):
+            with lock:
+                active["now"] += 1
+                active["max"] = max(active["max"], active["now"])
+            _time.sleep(0.05)
+            with lock:
+                active["now"] -= 1
+            return {"url": payload["url"], "content": "x"}
+
+        original = provider_mod._post_json
+        provider_mod._post_json = fake_post
+        try:
+            out = self.provider.extract([f"https://example.com/{i}" for i in range(6)])
+        finally:
+            provider_mod._post_json = original
+        self.assertEqual(len(out), 6)
+        self.assertGreaterEqual(active["max"], 2)
+
+    def test_extract_empty_content_is_an_error_entry(self):
+        original = provider_mod._post_json
+        provider_mod._post_json = lambda path, payload: {"url": payload["url"], "content": ""}
+        try:
+            out = self.provider.extract(["https://example.com/a"])
+        finally:
+            provider_mod._post_json = original
+        self.assertIn("error", out[0])
+
+    def test_route_resolution_failure_returns_data_not_raise(self):
+        original = provider_mod.resolve_route
+        provider_mod.resolve_route = lambda kind: (_ for _ in ()).throw(RuntimeError("no scope"))
+        try:
+            out = self.provider.search("q", 1)
+            ext = self.provider.extract(["https://example.com/a"])
+        finally:
+            provider_mod.resolve_route = original
+        self.assertFalse(out["success"])
+        self.assertIn("no scope", out["error"])
+        self.assertIn("no scope", ext[0]["error"])
+
+    def test_search_coerces_non_string_fields(self):
+        original = provider_mod._post_json
+        provider_mod._post_json = lambda path, payload: {
+            "results": [{"title": 123, "url": None, "snippet": 5, "position": "first"}]
+        }
+        try:
+            out = self.provider.search("q", 1)
+        finally:
+            provider_mod._post_json = original
+        self.assertTrue(out["success"])
+        hit = out["data"]["web"][0]
+        self.assertEqual(hit["title"], "123")
+        self.assertEqual(hit["url"], "")
+        self.assertEqual(hit["description"], "5")
+        self.assertEqual(hit["position"], 1)
+
+    def test_version_matches_plugin_manifest(self):
+        import re
+
+        manifest = (ROOT / "plugin.yaml").read_text()
+        match = re.search(r'^version:\s*"?([^"\n]+)"?\s*$', manifest, re.M)
+        self.assertIsNotNone(match)
+        self.assertEqual(provider_mod._VERSION, match.group(1))
 
 
 if __name__ == "__main__":
